@@ -26,6 +26,13 @@ Stock Producer → Apache Kafka → Stream Consumer → SQLite
 
 ---
 
+## Screenshots
+
+![Dashboard](screenshots/dashboard.png)
+![Anomalies](screenshots/anomalies.png)
+
+---
+
 ## Features
 
 - **Real-Time Data Pipeline** — Kafka 4.2 in KRaft mode (no ZooKeeper) streaming 5 ticks/second
