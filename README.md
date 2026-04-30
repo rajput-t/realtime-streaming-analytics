@@ -161,23 +161,3 @@ If `Z > 2.5`, the tick is flagged as an anomaly and highlighted on the dashboard
 | MSFT | $415.20 | 1.8% |
 | TSLA | $177.90 | 4.5% |
 | NVDA | $875.40 | 3.8% |
-
----
-
-## Resume Bullet Points
-
-- Built end-to-end real-time data pipeline using Apache Kafka 4.2 (KRaft mode) streaming 5 equity ticks/second
-- Implemented Geometric Brownian Motion for realistic stock price simulation used in quantitative finance
-- Developed statistical anomaly detection using Z-score method with rolling window analysis (2.5σ threshold)
-- Deployed live Streamlit dashboard with Plotly visualizations auto-refreshing every 2 seconds
-- Persisted all streaming data to SQLite with anomaly flags for historical analysis
-
----
-
-## Part of My Data Science Portfolio
-
-| # | Project | Stack |
-|---|---|---|
-| 1 | [Loan Default MLOps](https://github.com/YOUR_USERNAME/loan-default-mlops) | MLflow, FastAPI, scikit-learn |
-| 2 | [RAG Finance Assistant](https://github.com/YOUR_USERNAME/rag-finance-assistant) | Mistral 7B, LangChain, Streamlit |
-| 3 | Real-Time Streaming Analytics | Kafka, Streamlit, Anomaly Detection |
