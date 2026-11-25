@@ -34,6 +34,11 @@ def init_db():
             z_score REAL DEFAULT 0.0
         )
     """)
+    # The dashboard queries by time window
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_stock_ticks_timestamp
+        ON stock_ticks (timestamp)
+    """)
     conn.commit()
     conn.close()
     print("Database initialized at", DB_PATH)
