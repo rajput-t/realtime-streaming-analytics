@@ -1,0 +1,8 @@
+py312kafka/
+.git/
+.vscode/
+data/
+screenshots/
+**/__pycache__/
+*.pyc
+*.pyo

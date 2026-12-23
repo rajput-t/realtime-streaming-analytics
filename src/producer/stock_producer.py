@@ -1,68 +1,41 @@
 import json
+import sys
 import time
-import random
-import math
-from datetime import datetime
+from pathlib import Path
+
 from kafka import KafkaProducer
 
-# --- Configuration ---
-KAFKA_BROKER = "localhost:9092"
-TOPIC = "stock-ticks"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # make src/ importable
+from common.config import INJECT_RATE, KAFKA_BOOTSTRAP_SERVERS, TOPIC  # noqa: E402
+from common.market import generate_tick, new_market  # noqa: E402
 
-# Stocks we'll simulate
-STOCKS = {
-    "AAPL": {"price": 189.50, "volatility": 0.02},
-    "GOOGL": {"price": 141.80, "volatility": 0.025},
-    "MSFT": {"price": 415.20, "volatility": 0.018},
-    "TSLA": {"price": 177.90, "volatility": 0.045},
-    "NVDA": {"price": 875.40, "volatility": 0.038},
-}
-
-def generate_tick(symbol, stock):
-    """Generate a realistic stock tick using geometric brownian motion"""
-    volatility = stock["volatility"]
-    last_price = stock["price"]
-    
-    # Geometric Brownian Motion for realistic price movement
-    dt = 1/252  # one trading day fraction
-    drift = 0.001  # slight upward bias
-    shock = random.gauss(0, 1)
-    change = last_price * (drift * dt + volatility * math.sqrt(dt) * shock)
-    
-    new_price = round(last_price + change, 2)
-    stock["price"] = new_price  # update for next tick
-    
-    return {
-        "symbol": symbol,
-        "price": new_price,
-        "change": round(change, 4),
-        "change_pct": round((change / last_price) * 100, 4),
-        "volume": random.randint(100, 10000),
-        "timestamp": datetime.utcnow().isoformat(),
-    }
 
 def main():
     producer = KafkaProducer(
-        bootstrap_servers=KAFKA_BROKER,
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         value_serializer=lambda v: json.dumps(v).encode("utf-8")
     )
-    
-    print(f"Starting stock tick producer → topic: {TOPIC}")
+    stocks = new_market()
+
+    print(f"Starting stock tick producer → topic: {TOPIC} @ {KAFKA_BOOTSTRAP_SERVERS}")
+    print(f"Injected jumps: {INJECT_RATE:.2%} of ticks" if INJECT_RATE else "Injected jumps: off")
     print("Press Ctrl+C to stop\n")
-    
+
     try:
         while True:
-            for symbol, stock in STOCKS.items():
-                tick = generate_tick(symbol, stock)
+            for symbol, stock in stocks.items():
+                tick = generate_tick(symbol, stock, inject_rate=INJECT_RATE)
                 producer.send(TOPIC, value=tick)
-                print(f"[{tick['timestamp']}] {symbol}: ${tick['price']} ({tick['change_pct']:+.4f}%)")
-            
+                marker = "  ⚡ injected jump" if tick["is_injected"] else ""
+                print(f"[{tick['timestamp']}] {symbol}: ${tick['price']} ({tick['change_pct']:+.4f}%){marker}")
+
             producer.flush()
             time.sleep(1)  # one tick per second per stock
-            
+
     except KeyboardInterrupt:
         print("\nProducer stopped.")
         producer.close()
+
 
 if __name__ == "__main__":
     main()

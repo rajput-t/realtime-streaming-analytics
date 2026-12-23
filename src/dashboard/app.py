@@ -4,8 +4,8 @@ Reads the SQLite table written by src/consumer/stock_consumer.py and re-renders
 on a timer with st.fragment, so only the data panels refresh, not the page.
 """
 
-import os
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -14,14 +14,17 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-# --- Configuration ---
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DB_PATH = Path(os.environ.get("STOCKS_DB_PATH", PROJECT_ROOT / "data" / "stocks.db"))
-STOCKS = ["AAPL", "GOOGL", "MSFT", "TSLA", "NVDA"]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # make src/ importable
+from common import config  # noqa: E402
 
-# Mirrors the detector settings in src/consumer/stock_consumer.py
-Z_WINDOW = 20
-Z_THRESHOLD = 2.5
+# --- Configuration ---
+DB_PATH = config.DB_PATH
+STOCKS = list(config.STOCKS)
+Z_WINDOW = config.Z_WINDOW
+Z_THRESHOLD = config.Z_THRESHOLD
+
+# Columns added after the first release; older databases get NULL / 0.
+OPTIONAL_COLUMNS = {"is_injected": "0", "band_low": "NULL", "band_high": "NULL"}
 
 WINDOWS = {"1 min": 60, "5 min": 300, "15 min": 900, "1 hour": 3600}
 REFRESH_OPTIONS = [1, 2, 5, 10]
@@ -104,9 +107,8 @@ def plural(n: int, singular: str, plural_form: str) -> str:
 def load_window(window_s: int) -> tuple[pd.DataFrame, pd.Timestamp | None]:
     """Ticks from the last `window_s` seconds of data, anchored on the newest tick.
 
-    Adds the detector's rolling mean/std (computed on the *previous* Z_WINDOW
-    prices, exactly like the consumer) so the chart can draw the band a price
-    has to leave to be flagged.
+    band_low / band_high are written by the consumer: the price range each tick
+    was expected to land in, so the chart shows exactly what the detector used.
     """
     uri = f"{DB_PATH.resolve().as_uri()}?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
@@ -116,27 +118,27 @@ def load_window(window_s: int) -> tuple[pd.DataFrame, pd.Timestamp | None]:
         if row is None:
             return pd.DataFrame(), None
 
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(stock_ticks)")}
+        optional = ", ".join(
+            name if name in existing else f"{default} AS {name}"
+            for name, default in OPTIONAL_COLUMNS.items()
+        )
         latest = pd.Timestamp(row[0])
         start = latest - pd.Timedelta(seconds=window_s)
-        # Lead-in so the rolling band already exists at the left edge.
-        lead_start = start - pd.Timedelta(seconds=Z_WINDOW * 3)
         df = pd.read_sql_query(
-            """
-            SELECT symbol, price, change_pct, volume, timestamp, is_anomaly, z_score
+            f"""
+            SELECT symbol, price, change_pct, volume, timestamp, is_anomaly, z_score,
+                   {optional}
             FROM stock_ticks
             WHERE timestamp >= ?
             ORDER BY id
             """,
             conn,
-            params=(lead_start.isoformat(),),
+            params=(start.isoformat(),),
         )
 
     df["timestamp"] = pd.to_datetime(df["timestamp"])
-    prior = df.groupby("symbol")["price"].shift(1)
-    rolling = prior.groupby(df["symbol"]).rolling(Z_WINDOW)
-    df["band_mean"] = rolling.mean().reset_index(level=0, drop=True)
-    df["band_std"] = rolling.std(ddof=0).reset_index(level=0, drop=True)
-    df = df[df["timestamp"] >= start].reset_index(drop=True)
+    df["is_injected"] = df["is_injected"].fillna(0).astype(int)
     return df, latest
 
 
@@ -191,44 +193,41 @@ def _layout(tokens: dict, height: int, uirevision: str) -> dict:
 
 
 def detail_chart(sdf: pd.DataFrame, symbol: str, tokens: dict, uirevision: str) -> go.Figure:
-    """Price with the detector's ±Z band over a |Z| panel, sharing one time axis."""
+    """Price with the range the detector expected, over a |Z| panel, on one time axis."""
     color = symbol_colors(tokens)[symbol]
-    upper = sdf["band_mean"] + Z_THRESHOLD * sdf["band_std"]
-    lower = sdf["band_mean"] - Z_THRESHOLD * sdf["band_std"]
     anomalies = sdf[sdf["is_anomaly"] == 1]
-    ring = dict(color=tokens["surface"], width=2)
-    # Flag lives on the hovered tick itself, so the unified tooltip never pulls
-    # in a neighbouring anomaly marker.
-    flag = sdf["is_anomaly"].map({1: "  ⚠ anomaly"}).fillna("")
+    injected = sdf[sdf["is_injected"] == 1]
+    has_band = sdf["band_low"].notna().any()
+    dot_ring = dict(color=tokens["surface"], width=2)
+    injected_marker = dict(symbol="circle-open", size=17, color=tokens["ink"], line=dict(width=1.5))
+    # Flags live on the hovered tick itself, so the unified tooltip never pulls
+    # in a neighbouring marker.
+    flag = (
+        sdf["is_anomaly"].map({1: "  ⚠ anomaly"}).fillna("")
+        + sdf["is_injected"].map({1: "  ⚡ injected jump"}).fillna("")
+    )
 
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.07
     )
 
-    # Expected range: lower edge (invisible) + upper edge filled down to it.
-    fig.add_trace(
-        go.Scatter(
-            x=sdf["timestamp"], y=lower, mode="lines", line=dict(width=0),
-            hoverinfo="skip", showlegend=False,
-        ),
-        row=1, col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=sdf["timestamp"], y=upper, mode="lines", line=dict(width=0),
-            fill="tonexty", fillcolor=rgba(color, 0.14),
-            name=f"Expected range (±{Z_THRESHOLD}σ)", hoverinfo="skip", legendrank=3,
-        ),
-        row=1, col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=sdf["timestamp"], y=sdf["band_mean"], mode="lines",
-            line=dict(color=tokens["ink2"], width=1),
-            name=f"Rolling mean ({Z_WINDOW})", hovertemplate="$%{y:,.2f}", legendrank=2,
-        ),
-        row=1, col=1,
-    )
+    if has_band:
+        # Expected range: lower edge (invisible) + upper edge filled down to it.
+        fig.add_trace(
+            go.Scatter(
+                x=sdf["timestamp"], y=sdf["band_low"], mode="lines", line=dict(width=0),
+                hoverinfo="skip", showlegend=False,
+            ),
+            row=1, col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=sdf["timestamp"], y=sdf["band_high"], mode="lines", line=dict(width=0),
+                fill="tonexty", fillcolor=rgba(color, 0.18),
+                name=f"Expected range (±{Z_THRESHOLD:g}σ)", hoverinfo="skip", legendrank=2,
+            ),
+            row=1, col=1,
+        )
     fig.add_trace(
         go.Scatter(
             x=sdf["timestamp"], y=sdf["price"], mode="lines",
@@ -240,14 +239,22 @@ def detail_chart(sdf: pd.DataFrame, symbol: str, tokens: dict, uirevision: str) 
     fig.add_trace(
         go.Scatter(
             x=anomalies["timestamp"], y=anomalies["price"], mode="markers",
-            marker=dict(color=tokens["critical"], size=10, line=ring),
-            name="Anomaly", hoverinfo="skip", legendrank=4,
+            marker=dict(color=tokens["critical"], size=10, line=dot_ring),
+            name="Anomaly (flagged)", hoverinfo="skip", legendrank=3,
         ),
         row=1, col=1,
     )
+    if not injected.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=injected["timestamp"], y=injected["price"], mode="markers",
+                marker=injected_marker, name="Injected jump", hoverinfo="skip", legendrank=4,
+            ),
+            row=1, col=1,
+        )
 
     # |Z| panel.
-    z_top = max(4.0, float(sdf["z_score"].max() or 0) * 1.15)
+    z_top = max(Z_THRESHOLD * 1.6, float(sdf["z_score"].max() or 0) * 1.15)
     fig.add_hrect(
         y0=Z_THRESHOLD, y1=z_top, fillcolor=tokens["critical_fill"], line_width=0,
         row=2, col=1,
@@ -256,7 +263,7 @@ def detail_chart(sdf: pd.DataFrame, symbol: str, tokens: dict, uirevision: str) 
         go.Scatter(
             x=[sdf["timestamp"].iloc[0], sdf["timestamp"].iloc[-1]], y=[Z_THRESHOLD] * 2,
             mode="lines", line=dict(color=tokens["critical"], width=1, dash="dash"),
-            name=f"|Z| threshold ({Z_THRESHOLD})", hoverinfo="skip", legendrank=5,
+            name=f"|Z| threshold ({Z_THRESHOLD:g})", hoverinfo="skip", legendrank=5,
         ),
         row=2, col=1,
     )
@@ -271,11 +278,19 @@ def detail_chart(sdf: pd.DataFrame, symbol: str, tokens: dict, uirevision: str) 
     fig.add_trace(
         go.Scatter(
             x=anomalies["timestamp"], y=anomalies["z_score"], mode="markers",
-            marker=dict(color=tokens["critical"], size=8, line=ring),
+            marker=dict(color=tokens["critical"], size=8, line=dot_ring),
             hoverinfo="skip", showlegend=False,
         ),
         row=2, col=1,
     )
+    if not injected.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=injected["timestamp"], y=injected["z_score"], mode="markers",
+                marker={**injected_marker, "size": 14}, hoverinfo="skip", showlegend=False,
+            ),
+            row=2, col=1,
+        )
     fig.update_layout(**_layout(tokens, 470, uirevision))
     fig.update_xaxes(**_axis(tokens))
     fig.update_xaxes(title_text="Time (UTC)", row=2, col=1)
@@ -310,7 +325,7 @@ def overview_chart(df: pd.DataFrame, tokens: dict, uirevision: str) -> go.Figure
     # Direct labels at each line end, nudged apart so they never overlap.
     y_vals = [v for v, *_ in ends]
     span = (max(y_vals) - min(y_vals)) or 1.0
-    min_gap = max(span * 0.09, 0.02)
+    min_gap = max(span * 0.12, 0.02)
     last_y = None
     for value, symbol, ts in sorted(ends):
         y = value if last_y is None else max(value, last_y + min_gap)
@@ -435,22 +450,27 @@ def render_detail(df: pd.DataFrame, tokens: dict, window_label: str) -> None:
             config=PLOTLY_CONFIG, theme=None, key="detail_chart",
         )
         st.caption(
-            f"Shaded band: rolling {Z_WINDOW}-tick mean ± {Z_THRESHOLD}σ. "
-            "A tick outside it is flagged as an anomaly. Drag to zoom, double-click to reset."
+            f"Shaded band: where each tick was expected to land, given the mean ± {Z_THRESHOLD:g}σ "
+            f"of the previous {Z_WINDOW} returns. A tick outside it is flagged. "
+            "Rings mark injected jumps: ring with a red dot = caught, ring alone = missed, "
+            "red dot alone = false alarm. Drag to zoom, double-click to reset."
         )
         with st.expander(f"{symbol} ticks as a table"):
             table = sdf.sort_values("timestamp", ascending=False).head(200)
             st.dataframe(
-                table[["timestamp", "price", "change_pct", "volume", "z_score", "is_anomaly"]],
+                table[["timestamp", "price", "band_low", "band_high", "change_pct", "z_score",
+                       "is_anomaly", "is_injected"]],
                 hide_index=True,
                 height=280,
                 column_config={
                     "timestamp": st.column_config.DatetimeColumn("Time (UTC)", format="HH:mm:ss.SSS"),
                     "price": st.column_config.NumberColumn("Price", format="$%.2f"),
+                    "band_low": st.column_config.NumberColumn("Expected low", format="$%.2f"),
+                    "band_high": st.column_config.NumberColumn("Expected high", format="$%.2f"),
                     "change_pct": st.column_config.NumberColumn("Tick change", format="%+.4f%%"),
-                    "volume": st.column_config.NumberColumn("Volume", format="%d"),
                     "z_score": st.column_config.NumberColumn("|Z|", format="%.2f"),
                     "is_anomaly": st.column_config.CheckboxColumn("Anomaly"),
+                    "is_injected": st.column_config.CheckboxColumn("Injected"),
                 },
             )
 
@@ -474,6 +494,25 @@ def render_pipeline_stats(df: pd.DataFrame, latest: pd.Timestamp) -> None:
         else:
             d.metric("Peak |Z|", "—")
 
+        # Only ticks the detector could score; jumps during its warm-up don't count as misses.
+        scored = df["band_low"].notna()
+        flagged = (df["is_anomaly"] == 1) & scored
+        injected = (df["is_injected"] == 1) & scored
+        tp = int((flagged & injected).sum())
+        n_flagged, n_injected = int(flagged.sum()), int(injected.sum())
+        e, f = st.columns(2)
+        if n_injected:
+            precision = f"{tp / n_flagged:.0%}" if n_flagged else "—"
+            e.metric("Precision", precision,
+                     help=f"Flags that were injected jumps: {tp} of {n_flagged}")
+            f.metric("Recall", f"{tp / n_injected:.0%}",
+                     help=f"Injected jumps that were flagged: {tp} of {n_injected}")
+        else:
+            no_truth = ("No injected jumps in this window, so there is nothing to score against. "
+                        "The producer injects them when INJECT_RATE > 0.")
+            e.metric("Precision", "—", help=no_truth)
+            f.metric("Recall", "—", help=no_truth)
+
 
 def render_anomaly_feed(df: pd.DataFrame, window_label: str) -> None:
     feed = df[df["is_anomaly"] == 1].sort_values("timestamp", ascending=False).head(100).copy()
@@ -485,15 +524,18 @@ def render_anomaly_feed(df: pd.DataFrame, window_label: str) -> None:
             st.caption(f"No anomalies in the last {window_label}.")
             return
         st.dataframe(
-            feed[["timestamp", "symbol", "price", "change_pct", "z_score"]],
+            feed[["timestamp", "symbol", "change_pct", "z_score", "is_injected"]],
             hide_index=True,
             height=316,
             column_config={
                 "timestamp": st.column_config.DatetimeColumn("Time", format="HH:mm:ss", width="small"),
                 "symbol": st.column_config.TextColumn("Symbol", width="small"),
-                "price": st.column_config.NumberColumn("Price", format="$%.2f", width="small"),
                 "change_pct": st.column_config.NumberColumn("Move", format="%+.2f%%", width="small"),
                 "z_score": st.column_config.NumberColumn("|Z|", format="%.2f", width="small"),
+                "is_injected": st.column_config.CheckboxColumn(
+                    "Injected", width="small",
+                    help="Ticked when the producer injected a jump here: a true positive",
+                ),
             },
         )
 
@@ -551,10 +593,12 @@ with st.sidebar:
     st.divider()
     st.subheader("Detector", anchor=False)
     st.markdown(
-        f"Each tick is scored against the previous **{Z_WINDOW} prices** of its symbol "
-        f"and flagged when **|Z| > {Z_THRESHOLD}**."
+        f"Each tick's return is scored against the previous **{Z_WINDOW} returns** of its "
+        f"symbol and flagged when **|Z| > {Z_THRESHOLD:g}**."
     )
-    st.latex(r"Z = \frac{p_t - \mu_{%d}}{\sigma_{%d}}" % (Z_WINDOW, Z_WINDOW))
+    # Two lines: one formula is wider than the sidebar.
+    st.latex(r"r_t = \ln\frac{p_t}{p_{t-1}}")
+    st.latex(r"Z = \frac{r_t - \mu_{%d}}{\sigma_{%d}}" % (Z_WINDOW, Z_WINDOW))
 
     st.divider()
     st.caption(f"Topic `stock-ticks` · database `{DB_PATH.name}`")

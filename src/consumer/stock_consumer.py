@@ -1,24 +1,27 @@
 import json
 import sqlite3
-import numpy as np
-from datetime import datetime
+import sys
+from pathlib import Path
+
 from kafka import KafkaConsumer
-from collections import defaultdict, deque
 
-# --- Configuration ---
-KAFKA_BROKER = "localhost:9092"
-TOPIC = "stock-ticks"
-DB_PATH = "data/stocks.db"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # make src/ importable
+from common.config import (  # noqa: E402
+    DB_PATH, KAFKA_BOOTSTRAP_SERVERS, TOPIC, Z_THRESHOLD, Z_WINDOW,
+)
+from common.detector import ReturnZScoreDetector  # noqa: E402
 
-# Rolling window for anomaly detection
-WINDOW_SIZE = 20  # last 20 ticks per stock
-Z_SCORE_THRESHOLD = 2.5  # flag if price moves > 2.5 standard deviations
+# Columns added after the first release; added in place to existing databases.
+NEW_COLUMNS = {
+    "is_injected": "INTEGER DEFAULT 0",
+    "band_low": "REAL",
+    "band_high": "REAL",
+}
 
-# In-memory price windows per stock
-price_windows = defaultdict(lambda: deque(maxlen=WINDOW_SIZE))
 
 # --- Database Setup ---
 def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
@@ -34,6 +37,10 @@ def init_db():
             z_score REAL DEFAULT 0.0
         )
     """)
+    existing = {row[1] for row in cursor.execute("PRAGMA table_info(stock_ticks)")}
+    for name, ddl in NEW_COLUMNS.items():
+        if name not in existing:
+            cursor.execute(f"ALTER TABLE stock_ticks ADD COLUMN {name} {ddl}")
     # The dashboard queries by time window
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_stock_ticks_timestamp
@@ -43,35 +50,16 @@ def init_db():
     conn.close()
     print("Database initialized at", DB_PATH)
 
-# --- Anomaly Detection ---
-def detect_anomaly(symbol, price):
-    window = price_windows[symbol]
-    
-    if len(window) < WINDOW_SIZE:
-        window.append(price)
-        return False, 0.0
-    
-    mean = np.mean(window)
-    std = np.std(window)
-    
-    if std == 0:
-        window.append(price)
-        return False, 0.0
-    
-    z_score = abs((price - mean) / std)
-    window.append(price)
-    
-    is_anomaly = z_score > Z_SCORE_THRESHOLD
-    return is_anomaly, round(z_score, 4)
 
 # --- Save to DB ---
-def save_tick(tick, is_anomaly, z_score):
+def save_tick(tick, score):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO stock_ticks 
-        (symbol, price, change, change_pct, volume, timestamp, is_anomaly, z_score)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO stock_ticks
+        (symbol, price, change, change_pct, volume, timestamp,
+         is_anomaly, z_score, is_injected, band_low, band_high)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         tick["symbol"],
         tick["price"],
@@ -79,42 +67,49 @@ def save_tick(tick, is_anomaly, z_score):
         tick["change_pct"],
         tick["volume"],
         tick["timestamp"],
-        int(is_anomaly),
-        z_score
+        int(score.is_anomaly),
+        score.z_score,
+        int(tick.get("is_injected", False)),
+        score.band_low,
+        score.band_high,
     ))
     conn.commit()
     conn.close()
 
+
 # --- Main ---
 def main():
     init_db()
-    
+    detector = ReturnZScoreDetector(window=Z_WINDOW, threshold=Z_THRESHOLD)
+
     consumer = KafkaConsumer(
         TOPIC,
-        bootstrap_servers=KAFKA_BROKER,
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         auto_offset_reset="latest",
         group_id="stock-consumer-group"
     )
-    
-    print(f"Listening on topic: {TOPIC}")
-    print(f"Anomaly threshold: Z-score > {Z_SCORE_THRESHOLD}\n")
-    
+
+    print(f"Listening on topic: {TOPIC} @ {KAFKA_BOOTSTRAP_SERVERS}")
+    print(f"Anomaly rule: |Z| of log return > {Z_THRESHOLD} over the last {Z_WINDOW} returns\n")
+
     try:
         for message in consumer:
             tick = message.value
             symbol = tick["symbol"]
             price = tick["price"]
-            
-            is_anomaly, z_score = detect_anomaly(symbol, price)
-            save_tick(tick, is_anomaly, z_score)
-            
-            status = "🚨 ANOMALY" if is_anomaly else "✅"
-            print(f"{status} [{tick['timestamp']}] {symbol}: ${price} | Z-score: {z_score}")
-            
+
+            score = detector.update(symbol, price)
+            save_tick(tick, score)
+
+            status = "🚨 ANOMALY" if score.is_anomaly else "✅"
+            injected = "  (injected)" if tick.get("is_injected") else ""
+            print(f"{status} [{tick['timestamp']}] {symbol}: ${price} | Z-score: {score.z_score}{injected}")
+
     except KeyboardInterrupt:
         print("\nConsumer stopped.")
         consumer.close()
+
 
 if __name__ == "__main__":
     main()

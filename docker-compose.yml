@@ -1,0 +1,91 @@
+# Whole pipeline in one command:  docker compose up --build
+# Dashboard: http://localhost:8501  (DASHBOARD_PORT to change)
+
+x-app: &app
+  build: .
+  image: realtime-streaming-analytics:latest
+  restart: unless-stopped
+  environment:
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    KAFKA_TOPIC: stock-ticks
+    STOCKS_DB_PATH: /app/data/stocks.db
+    Z_WINDOW: ${Z_WINDOW:-50}
+    Z_THRESHOLD: ${Z_THRESHOLD:-4.0}
+    INJECT_RATE: ${INJECT_RATE:-0.005}
+
+services:
+  kafka:
+    image: apache/kafka:4.2.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms512m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 15s
+      retries: 30
+      start_period: 15s
+    restart: unless-stopped
+
+  kafka-init:
+    image: apache/kafka:4.2.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /opt/kafka/bin/kafka-topics.sh
+      - --bootstrap-server=kafka:9092
+      - --create
+      - --if-not-exists
+      - --topic=stock-ticks
+      - --partitions=1
+      - --replication-factor=1
+    restart: "no"
+
+  consumer:
+    <<: *app
+    command: ["python", "src/consumer/stock_consumer.py"]
+    volumes:
+      - stocks-data:/app/data
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  producer:
+    <<: *app
+    command: ["python", "src/producer/stock_producer.py"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      consumer:
+        condition: service_started
+
+  dashboard:
+    <<: *app
+    command:
+      - streamlit
+      - run
+      - src/dashboard/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
+    volumes:
+      - stocks-data:/app/data
+    depends_on:
+      - consumer
+
+volumes:
+  stocks-data:
