@@ -79,6 +79,8 @@ realtime-streaming-analytics/
 │   │   └── app.py                 # Streamlit live dashboard
 │   └── evaluation/
 │       └── evaluate_detector.py   # Offline precision/recall of detector settings
+├── tests/
+│   └── test_pipeline.py           # Unit tests (no Kafka needed)
 ├── .streamlit/
 │   └── config.toml                # Dashboard theme
 ├── data/
@@ -254,6 +256,18 @@ jumps; real market data would need its own labels.
 
 ---
 
+## Tests
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+They cover the detector, the price simulator, saving to SQLite (including upgrading an older database)
+and the evaluation. No Kafka broker is needed.
+
+---
+
 ## Stocks Simulated
 
 | Symbol | Base Price | Volatility |
@@ -263,3 +277,9 @@ jumps; real market data would need its own labels.
 | MSFT | $415.20 | 1.8% |
 | TSLA | $177.90 | 4.5% |
 | NVDA | $875.40 | 3.8% |
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE).
