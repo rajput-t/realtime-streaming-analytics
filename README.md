@@ -1,6 +1,7 @@
 # Real-Time Streaming Analytics
 ### Kafka · Python · Streamlit · Anomaly Detection
 
+[![tests](https://github.com/rajput-t/realtime-streaming-analytics/actions/workflows/tests.yml/badge.svg)](https://github.com/rajput-t/realtime-streaming-analytics/actions/workflows/tests.yml)
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
 ![Kafka](https://img.shields.io/badge/Apache%20Kafka-4.2.0-black)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.56.0-red)
